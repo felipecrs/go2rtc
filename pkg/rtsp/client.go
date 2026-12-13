@@ -183,6 +183,49 @@ func (c *Conn) Do(req *tcp.Request) (*tcp.Response, error) {
 	return res, fmt.Errorf("wrong response on %s", req.Method)
 }
 
+// do is Do for a session in any state. Handle reads the socket of a playing
+// session, so it hands the response over instead of ReadResponse.
+func (c *Conn) do(req *tcp.Request) (*tcp.Response, error) {
+	if c.state.Load() == StatePlay {
+		return c.doPlaying(req)
+	}
+	return c.Do(req)
+}
+
+// doPlaying waits for the response from Handle. Unlike Do, it does not follow
+// a redirect or repeat the request with new credentials.
+func (c *Conn) doPlaying(req *tcp.Request) (*tcp.Response, error) {
+	ch := make(chan *tcp.Response, 4)
+	c.responses.Store(&ch)
+	defer c.responses.Store(nil)
+
+	if err := c.WriteRequest(req); err != nil {
+		return nil, err
+	}
+
+	timeout := time.NewTimer(core.ConnDeadline)
+	defer timeout.Stop()
+
+	for {
+		select {
+		case res := <-ch:
+			if res == nil {
+				return nil, errors.New("rtsp: connection closed")
+			}
+			// skip the answer to a keepalive
+			if res.Header.Get("CSeq") != req.Header["CSeq"][0] {
+				continue
+			}
+			if res.StatusCode != http.StatusOK {
+				return res, fmt.Errorf("wrong response on %s", req.Method)
+			}
+			return res, nil
+		case <-timeout.C:
+			return nil, fmt.Errorf("no response on %s", req.Method)
+		}
+	}
+}
+
 func (c *Conn) Options() error {
 	req := &tcp.Request{Method: MethodOptions, URL: c.URL}
 
@@ -462,10 +505,14 @@ func (c *Conn) Teardown() (err error) {
 }
 
 func (c *Conn) Close() error {
-	c.setupChannels = nil
 	if c.mode == core.ModeActiveProducer {
 		_ = c.Teardown()
 	}
+	return c.closeConn()
+}
+
+func (c *Conn) closeConn() error {
+	c.setupChannels = nil
 	for _, conn := range c.udpConn {
 		_ = conn.Close()
 	}

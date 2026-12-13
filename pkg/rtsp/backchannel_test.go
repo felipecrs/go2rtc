@@ -52,6 +52,15 @@ type fakeCamera struct {
 
 	sdp         string
 	rejectSetup int // session index that fails on SETUP, -1 for none
+
+	// dahua models a Dahua doorbell. The first backchannel DESCRIBE holds the
+	// speaker, and other sessions get 404 until it is released. A session
+	// releases it slowly, only after it answers TEARDOWN.
+	dahua bool
+	// closeOnTeardown closes the connection on TEARDOWN without an answer.
+	closeOnTeardown bool
+
+	holder int // session that holds the speaker, for dahua
 }
 
 func newFakeCamera(t *testing.T, rejectSetup int) *fakeCamera {
@@ -59,12 +68,19 @@ func newFakeCamera(t *testing.T, rejectSetup int) *fakeCamera {
 }
 
 func newFakeCameraWithSDP(t *testing.T, rejectSetup int, sdp string) *fakeCamera {
+	return startFakeCamera(t, &fakeCamera{rejectSetup: rejectSetup, sdp: sdp})
+}
+
+func startFakeCamera(t *testing.T, cam *fakeCamera) *fakeCamera {
 	ln, err := net.Listen("tcp", "localhost:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	cam := &fakeCamera{ln: ln, played: make(chan int, 10), rtp: make(chan fakeRTP, 10), rejectSetup: rejectSetup, sdp: sdp}
+	cam.ln = ln
+	cam.played = make(chan int, 10)
+	cam.rtp = make(chan fakeRTP, 10)
+	cam.holder = -1
 	go func() {
 		for {
 			conn, err := ln.Accept()
@@ -87,8 +103,28 @@ func (cam *fakeCamera) methods(i int) []string {
 	return append([]string{}, cam.sessions[i]...)
 }
 
+// hold gives the speaker to a session, unless another session holds it.
+func (cam *fakeCamera) hold(i int) bool {
+	cam.mu.Lock()
+	defer cam.mu.Unlock()
+	if cam.holder >= 0 && cam.holder != i {
+		return false
+	}
+	cam.holder = i
+	return true
+}
+
+func (cam *fakeCamera) release(i int) {
+	cam.mu.Lock()
+	defer cam.mu.Unlock()
+	if cam.holder == i {
+		cam.holder = -1
+	}
+}
+
 func (cam *fakeCamera) handle(conn net.Conn, i int) {
 	defer conn.Close()
+	defer cam.release(i)
 	r := bufio.NewReader(conn)
 
 	for {
@@ -119,11 +155,19 @@ func (cam *fakeCamera) handle(conn net.Conn, i int) {
 		cam.sessions[i] = append(cam.sessions[i], req.Method)
 		cam.mu.Unlock()
 
+		if req.Method == MethodTeardown && cam.closeOnTeardown {
+			return
+		}
+
 		res := "RTSP/1.0 200 OK\r\nCSeq: " + req.Header.Get("CSeq") + "\r\n"
 		switch {
 		case req.Method == MethodSetup && i == cam.rejectSetup:
 			res = "RTSP/1.0 453 Not Enough Bandwidth\r\nCSeq: " + req.Header.Get("CSeq") + "\r\n\r\n"
 		case req.Method == MethodDescribe:
+			if cam.dahua && strings.Contains(req.Header.Get("Require"), "backchannel") && !cam.hold(i) {
+				res = "RTSP/1.0 404 Not Found\r\nCSeq: " + req.Header.Get("CSeq") + "\r\n\r\n"
+				break
+			}
 			res += "Content-Type: application/sdp\r\nContent-Length: " +
 				strconv.Itoa(len(cam.sdp)) + "\r\n\r\n" + cam.sdp
 		case req.Method == MethodSetup:
@@ -133,6 +177,10 @@ func (cam *fakeCamera) handle(conn net.Conn, i int) {
 					strconv.Itoa(fakeBackchannelChannel) + "-" + strconv.Itoa(fakeBackchannelChannel+1)
 			}
 			res += "Session: " + strconv.Itoa(i+1) + ";timeout=60\r\nTransport: " + transport + "\r\n\r\n"
+		case req.Method == MethodTeardown && cam.dahua:
+			time.Sleep(50 * time.Millisecond) // slow to release the speaker
+			cam.release(i)
+			res += "\r\n"
 		default:
 			res += "\r\n"
 		}
@@ -446,6 +494,87 @@ func TestBackchannelFallback(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
+}
+
+// TestBackchannelReconnectWaitsTeardown - the camera allows one backchannel
+// session and is slow to release it, so the reconnect must wait for the answer
+// to TEARDOWN before it asks for the backchannel again.
+func TestBackchannelReconnectWaitsTeardown(t *testing.T) {
+	cam := startFakeCamera(t, &fakeCamera{rejectSetup: -1, sdp: backchannelSDP, dahua: true})
+	defer cam.ln.Close()
+
+	client, backchannel := playingClient(t, cam)
+	defer client.Stop()
+
+	mic := core.NewReceiver(
+		&core.Media{Kind: core.KindAudio, Direction: core.DirectionRecvonly},
+		&core.Codec{Name: core.CodecPCMU, ClockRate: 8000, PayloadType: 0},
+	)
+	if err := client.AddTrack(backchannel, backchannel.Codecs[0], mic); err != nil {
+		t.Fatal(err)
+	}
+
+	// session 1 is the refused backchannel session, session 2 is the reconnect
+	if got := waitPlayed(t, cam); got != 2 {
+		t.Fatalf("waitPlayed(t, cam) = %v, want %v", got, 2)
+	}
+	if want, got := []string{MethodDescribe, MethodSetup, MethodSetup, MethodPlay}, cam.methods(2); !slices.Equal(got, want) {
+		t.Fatalf("cam.methods(2) = %v, want %v", got, want)
+	}
+	waitBackchannelRTP(t, cam, mic, 2)
+}
+
+// TestBackchannelReconnectClosed - a camera that closes the connection on
+// TEARDOWN instead of answering must not delay the reconnect.
+func TestBackchannelReconnectClosed(t *testing.T) {
+	cam := startFakeCamera(t, &fakeCamera{rejectSetup: 1, sdp: backchannelSDP, closeOnTeardown: true})
+	defer cam.ln.Close()
+
+	client, backchannel := playingClient(t, cam)
+	defer client.Stop()
+
+	mic := core.NewReceiver(
+		&core.Media{Kind: core.KindAudio, Direction: core.DirectionRecvonly},
+		&core.Codec{Name: core.CodecPCMU, ClockRate: 8000, PayloadType: 0},
+	)
+	start := time.Now()
+	if err := client.AddTrack(backchannel, backchannel.Codecs[0], mic); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("AddTrack took %v, the wait for TEARDOWN did not end with the connection", d)
+	}
+
+	if got := waitPlayed(t, cam); got != 2 {
+		t.Fatalf("waitPlayed(t, cam) = %v, want %v", got, 2)
+	}
+	waitBackchannelRTP(t, cam, mic, 2)
+}
+
+// playingClient starts the video of the camera and returns its backchannel media.
+func playingClient(t *testing.T, cam *fakeCamera) (*Conn, *core.Media) {
+	t.Helper()
+
+	client := NewClient("rtsp://" + cam.ln.Addr().String() + "/stream")
+	client.Backchannel = true
+	if err := client.Dial(); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Describe(); err != nil {
+		t.Fatal(err)
+	}
+
+	video, backchannel := client.GetMedias()[0], client.GetMedias()[1]
+	if _, err := client.GetTrack(video, video.Codecs[0]); err != nil {
+		t.Fatal(err)
+	}
+
+	go func() { _ = client.Start() }()
+
+	if got := waitPlayed(t, cam); got != 0 {
+		t.Fatalf("waitPlayed(t, cam) = %v, want %v", got, 0)
+	}
+	return client, backchannel
 }
 
 // Reconnect must not restore transports for detached senders, even if the
